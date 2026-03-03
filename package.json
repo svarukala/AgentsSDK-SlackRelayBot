@@ -28,7 +28,7 @@
     "@microsoft/agents-copilotstudio-client": "^1.0.0",
     "@azure/msal-node": "^2.15.0",
     "@slack/bolt": "^3.19.0",
-    "express": "^4.19.2",
+    "express": "^4.22.1",
     "dotenv": "^16.4.5",
     "ws": "^8.18.0"
   },
