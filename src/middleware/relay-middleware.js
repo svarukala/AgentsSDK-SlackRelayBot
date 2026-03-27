@@ -39,6 +39,10 @@ import {
     ConnectionSettings          // Settings needed to establish the connection
 } from '@microsoft/agents-copilotstudio-client';
 import { ConfidentialClientApplication } from '@azure/msal-node';  // Microsoft's authentication library
+import { transformAdaptiveCardToBlocks } from '../utils/adaptive-to-block.js';
+import { convertMarkdownToSlack } from '../utils/markdown-converter.js';
+
+
 
 class RelayMiddleware {
     constructor(config, slackClient = null) {
@@ -161,15 +165,26 @@ class RelayMiddleware {
     async createAgentsConnection(client) {
         try {
             // Tell Copilot Studio to start a new conversation
-            // The 'true' parameter means "start immediately" (vs waiting for user input)
-            const conversationActivity = await client.startConversationAsync(true);
+            // Use streaming to capture the initial activities and conversation ID
+            const stream = client.startConversationStreaming(true);
             
-            console.log(`🔗 Conversation started: ${conversationActivity.conversation?.id}`);
+            let conversationId;
+            let conversationActivity;
+
+            // Iterate through the stream to establish connection and get conversation ID
+            for await (const activity of stream) {
+                if (activity.conversation?.id) {
+                    conversationId = activity.conversation.id;
+                    conversationActivity = activity;
+                }
+            }
+            
+            console.log(`🔗 Conversation started: ${conversationId}`);
             
             // Return all the important details about this new conversation
             return {
                 client,                                             // The connection object we'll use to send messages
-                conversationId: conversationActivity.conversation?.id,  // Unique ID for this conversation
+                conversationId: conversationId,  // Unique ID for this conversation
                 conversationActivity                               // Full details about the conversation
             };
         } catch (error) {
@@ -377,11 +392,28 @@ class RelayMiddleware {
             console.log(`📤 Sending message from user ${userId}: "${messageText}"`);
 
             // Post initial "thinking" message to show the bot is processing
-            thinkingMessage = await this.postThinkingMessage(userId);
+            thinkingMessage = await this.postThinkingMessage(userId, "Thinking...");
 
             // Look for an existing connection for this user
             // This is like checking if we already have an open phone line to this person
             let connection = this.activeConnections.get(userId);
+            
+            // If we have an existing connection and a new token is provided, update the client
+            // This ensures we always use the freshest token available, preventing "TokenExpired" errors
+            // even if the conversation has been open for a long time.
+            if (connection && userToken) {
+                console.log(`♻️ Refreshing connection client for user ${userId} with fresh token`);
+                
+                const connectionConfig = {
+                    environmentId: this.config.copilotStudio.environmentId,
+                    agentIdentifier: this.config.copilotStudio.agentIdentifier,
+                    authorityUrl: `${this.config.oauth.authority}/${this.config.copilotStudio.tenantId}`
+                };
+                
+                // Update the client instance with the new token
+                // We preserve the existing conversationId so the chat history isn't lost
+                connection.client = new CopilotStudioClient(connectionConfig, userToken);
+            }
             
             // If no connection exists, create a new one
             // This is like dialing the phone number if we haven't called this person yet
@@ -389,72 +421,114 @@ class RelayMiddleware {
                 connection = await this.createUserConnection(userId, userToken);
             }
 
-            // Send the message to Copilot Studio and wait for response
-            // This uses Microsoft's official API to ask the AI a question
-            const replies = await connection.client.askQuestionAsync(messageText, connection.conversationId);
+            // Send the message to Copilot Studio and process the streaming response
+            // This uses Microsoft's official API to send a message and get incremental updates
+            const activityPayload = {
+                type: 'message',
+                text: messageText
+            };
             
-            // DEBUG: Log the full response structure to understand what we're getting
-            console.log(`🔍 DEBUG: Received ${replies.length} activities from Copilot Studio`);
-            replies.forEach((activity, index) => {
-                console.log(`🔍 DEBUG: Activity ${index}:`, JSON.stringify(activity, null, 2));
-            });
+            // Use streaming API to get real-time updates
+            const stream = connection.client.sendActivityStreaming(activityPayload, connection.conversationId);
             
-            // Process the AI's response(s) - sometimes the AI sends multiple reply parts
-            // We combine all the text parts into one response
             let responseText = '';
             let consentCard = null;
             let userSignInCard = null;
-            replies.forEach((activity, index) => {
-                console.log(`🔍 DEBUG: Processing activity ${index}: type=${activity.type}, name=${activity.name || 'none'}, hasText=${!!activity.text}`);
+            let responseBlocks = [];
+            let lastThrottleTime = 0;
+            const THROTTLE_MS = 800; // Update Slack at most every 800ms to respect rate limits
+
+            console.log(`Input message sent, starting stream processing...`);
+            const startTime = Date.now();
+            let typingMessage = "Thinking...";
+            for await (const activity of stream) {
+                const elapsed = Date.now() - startTime;
+                console.log(`⏱️ DEBUG: Stream activity received at ${elapsed}ms. Type: ${activity.type}. Text length: ${activity.text?.length || 0}`);
                 
                 // Check if this reply part contains text (vs images, buttons, etc.)
                 if (activity.type === 'message' && activity.text) {
-                    responseText += activity.text + ' ';
+                    console.log(`📝 DEBUG: Text chunk: "${activity.text.substring(0, 50)}..."`);
+                    responseText += activity.text;
+                    
+                    // Throttle updates to Slack
+                    const now = Date.now();
+                    if (now - lastThrottleTime > THROTTLE_MS) {
+                        if (thinkingMessage?.ts && thinkingMessage?.channel) {
+                            console.log(`🔄 Updating thinking message with final response...`);
+                            const formattedText = convertMarkdownToSlack(responseText + " ▌");
+                            await this.updateThinkingMessage(thinkingMessage.channel, thinkingMessage.ts, formattedText, responseBlocks);
+                        }
+                        lastThrottleTime = now;
+                    }
+                } else if (activity.type === 'typing') {
+                    //typingMessage +=".";
+                    //thinkingMessage = await this.updateThinkingMessage(userId, typingMessage);
                 } else if (activity.name === 'connectors/consentCard') {
                     consentCard = activity;
                     console.log(`🔍 DEBUG: Consent card detected! Full activity:`, JSON.stringify(activity, null, 2));
                 } else if (activity.type === 'message' && !activity.text) {
                     // Check for sign-in card
-                    // A sign-in card is a message with an attachment of a specific content type.
                     const isSignInCard = activity.attachments?.some(
                         att => att.contentType === 'application/vnd.microsoft.card.oauth'
+                    );
+                    
+                    // Check for adaptive card
+                    const isAdaptiveCard = activity.attachments?.some(
+                        att => att.contentType === 'application/vnd.microsoft.card.adaptive'
                     );
 
                     if (isSignInCard) {
                         userSignInCard = activity;
                         console.log(`🔍 DEBUG: User sign-in card detected!`);
-                    }
-                    else{
-                    console.log(`⚠️ DEBUG: Received message activity with no text. Full activity:`, JSON.stringify(activity, null, 2));
+                    } else if (isAdaptiveCard) {
+                        console.log(`🔍 DEBUG: Adaptive card detected!`);
+                        const adaptiveCardAttachment = activity.attachments.find(att => att.contentType === 'application/vnd.microsoft.card.adaptive');
+                        if (adaptiveCardAttachment && adaptiveCardAttachment.content) {
+                            const newBlocks = transformAdaptiveCardToBlocks(adaptiveCardAttachment.content);
+                            responseBlocks.push(...newBlocks);
+                            console.log(`🧩 Converted Adaptive Card to ${newBlocks.length} Slack blocks.`);
+                        }
+                    } else {
+                        console.log(`⚠️ DEBUG: Received message activity with no text. Full activity:`, JSON.stringify(activity, null, 2));
                     }
                 }
-            });
+            }
+            
+            // Final update ensures the complete message is shown without cursor
+            if (thinkingMessage?.ts && thinkingMessage?.channel && (responseText || responseBlocks.length > 0)) {
+                const formattedFinalText = convertMarkdownToSlack(responseText);
+                await this.updateThinkingMessage(thinkingMessage.channel, thinkingMessage.ts, formattedFinalText, responseBlocks);
+            }
             
             // Clean up the response and provide a fallback if AI didn't respond with text
-            let finalResponse;
-            if (responseText.trim()) {
-                finalResponse = responseText.trim();
-            } else if (consentCard) {
+            let finalResponse = convertMarkdownToSlack(responseText.trim());
+            
+            if (!finalResponse && consentCard) {
                 // Automatically send "Allow" to proceed with the flow
                 console.log(`🤖 Automatically sending 'Allow' for consent card...`);
                 await this.handleConsentCardResponse(consentCard, userId);
                 finalResponse = "I've sent the consent approval. Please wait a moment for the process to complete.";
+                
+                // Update UI for consent flow
+                if (thinkingMessage?.ts && thinkingMessage?.channel) {
+                    await this.updateThinkingMessage(thinkingMessage.channel, thinkingMessage.ts, finalResponse);
+                }
 
-            } else {
+            } else if (!finalResponse && !userSignInCard) {
                 finalResponse = 'No response from Copilot Studio';
             }
 
             if (userSignInCard) {
-                finalResponse += " ";
-                finalResponse += await this.handleUserSignInCard(userSignInCard);
+                // Append sign-in instructions if needed
+                const signInText = await this.handleUserSignInCard(userSignInCard);
+                finalResponse += " " + signInText;
+                
+                if (thinkingMessage?.ts && thinkingMessage?.channel) {
+                    await this.updateThinkingMessage(thinkingMessage.channel, thinkingMessage.ts, finalResponse);
+                }
             }
             
-            console.log(`📥 Response received for user ${userId}: "${finalResponse}"`);
-            
-            // Update the thinking message with the actual response
-            if (thinkingMessage?.ts && thinkingMessage?.channel) {
-                await this.updateThinkingMessage(thinkingMessage.channel, thinkingMessage.ts, finalResponse);
-            }
+            console.log(`📥 Response completed for user ${userId}`);
             
             // Update the "last used" timestamp for this connection
             // This helps us know which connections are still active vs stale
@@ -499,13 +573,16 @@ async handleConsentCardResponse(activity, userId) {
         console.error(`❌ No active connection found for user ${userId} while handling consent response.`);
         return;
     }
-    const responses = await connection.client.askQuestionAsync(JSON.stringify(consentPayload), connection.conversationId);
-    console.log(`🤞 DEBUG: Received ${responses.length} activities for consent response`);
-    responses.forEach((activity, index) => {
+    
+    // Use streaming for consent response
+    const stream = connection.client.sendActivityStreaming(consentPayload, connection.conversationId);
+    
+    for await (const activity of stream) {
+        console.log(`🤞 DEBUG: Received activity for consent response:`, activity.type);
         if (activity.name === 'connectors/consentCard') {
-            this.handleConsentCardResponse(activity);
+            await this.handleConsentCardResponse(activity, userId);
         }
-    });
+    }
 }
 
     /**
@@ -719,7 +796,7 @@ async handleConsentCardResponse(activity, userId) {
      * @param {string} userId - The Slack user's ID (format: "slack_U1234567890")
      * @returns {Object|null} Object with timestamp and channel, or null if failed
      */
-    async postThinkingMessage(userId) {
+    async postThinkingMessage(userId, message) {
         try {
             // Only post thinking message if we have a Slack client available
             if (!this.slackClient) {
@@ -732,7 +809,7 @@ async handleConsentCardResponse(activity, userId) {
             
             const result = await this.slackClient.chat.postMessage({
                 channel: channelId,
-                text: ':thinking_face: Thinking...'
+                text: ':thinking_face: ' + message
             });
             
             console.log(`🤔 Posted thinking message for user ${userId}`);
@@ -755,7 +832,7 @@ async handleConsentCardResponse(activity, userId) {
      * @param {string} messageTs - The timestamp of the message to update
      * @param {string} responseText - The actual response text to display
      */
-    async updateThinkingMessage(channelId, messageTs, responseText) {
+    async updateThinkingMessage(channelId, messageTs, responseText, blocks = []) {
         try {
             // Only update if we have a Slack client available
             if (!this.slackClient) {
@@ -763,11 +840,36 @@ async handleConsentCardResponse(activity, userId) {
                 return;
             }
             
-            await this.slackClient.chat.update({
+            const payload = {
                 channel: channelId,
                 ts: messageTs,
-                text: responseText
-            });
+                text: responseText || " " // text is used as fallback notification text
+            };
+
+            // If blocks exist (from Adaptive Cards), use them.
+            // If responseText exists, we MUST wrap it in a block to ensure proper mrkdwn rendering
+            // when mixed with other blocks or just to be consistent.
+            if (responseText) {
+                const textBlock = {
+                    type: "section",
+                    text: {
+                        type: "mrkdwn",
+                        text: responseText
+                    }
+                };
+                
+                // If we have adaptive card blocks, prepend the text block
+                if (blocks && blocks.length > 0) {
+                    payload.blocks = [textBlock, ...blocks];
+                } else {
+                    // Otherwise just send the text block
+                    payload.blocks = [textBlock];
+                }
+            } else if (blocks && blocks.length > 0) {
+                 payload.blocks = blocks;
+            }
+
+            await this.slackClient.chat.update(payload);
             
             console.log(`✅ Updated thinking message in channel ${channelId}`);
             
@@ -776,10 +878,15 @@ async handleConsentCardResponse(activity, userId) {
             
             // Fallback: post new message if update fails
             try {
-                await this.slackClient.chat.postMessage({
+                const fallbackPayload = {
                     channel: channelId,
-                    text: responseText
-                });
+                    text: responseText || " "
+                };
+                if (blocks && blocks.length > 0) {
+                    fallbackPayload.blocks = blocks;
+                }
+                
+                await this.slackClient.chat.postMessage(fallbackPayload);
                 console.log(`📤 Posted fallback message in channel ${channelId}`);
             } catch (fallbackError) {
                 console.error('❌ Failed to post fallback message:', fallbackError);

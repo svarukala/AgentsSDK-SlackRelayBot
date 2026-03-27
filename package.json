@@ -25,11 +25,11 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "@microsoft/agents-copilotstudio-client": "^1.0.0",
     "@azure/msal-node": "^2.15.0",
+    "@microsoft/agents-copilotstudio-client": "^1.2.2",
     "@slack/bolt": "^3.19.0",
-    "express": "^4.19.2",
     "dotenv": "^16.4.5",
+    "express": "^4.19.2",
     "ws": "^8.18.0"
   },
   "devDependencies": {
